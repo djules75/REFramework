@@ -134,6 +134,38 @@ private:
         DXGI_FORMAT last_format{};
     } m_openxr;
 
+    struct AfrFoveatedCompositor {
+        bool ensure_pipeline(ID3D12Device* device);
+        ID3D12Resource* render(
+            ID3D12Device* device,
+            ID3D12Resource* backbuffer,
+            ID3D12Resource* fovea_backup,
+            ID3D12Resource* ui_fovea,
+            uint32_t out_w,
+            uint32_t out_h,
+            int eye_idx,
+            float vp_x, float vp_y, float vp_w, float vp_h,
+            float fade_l, float fade_r, float fade_t, float fade_b,
+            float rounded_radius,
+            float edge_cutout,
+            float blur_radius);
+        void reset();
+
+        d3d12::CommandContext cmd{};
+        ComPtr<ID3D12RootSignature> root_sig{};
+        ComPtr<ID3D12PipelineState> pso{};
+        ComPtr<ID3D12DescriptorHeap> srv_heap{};
+        ComPtr<ID3D12DescriptorHeap> rtv_heap{};
+        ComPtr<ID3D12Resource> periph_copy{};
+        ComPtr<ID3D12Resource> output{};
+        UINT srv_inc{0};
+        UINT rtv_inc{0};
+        uint32_t periph_w{0}, periph_h{0};
+        DXGI_FORMAT periph_fmt{DXGI_FORMAT_UNKNOWN};
+        uint32_t out_w{0}, out_h{0};
+        bool init_failed{false};
+    } m_afr_foveated;
+
     uint32_t m_backbuffer_size[2]{};
     bool m_backbuffer_is_8bit{false};
     bool m_force_reset{false};

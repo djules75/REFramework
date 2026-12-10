@@ -150,7 +150,7 @@ void VR::on_view_get_size(REManagedObject* scene_view, float* result) {
             }
 #endif
 
-            bool isFR = is_using_afw_foveated();
+            bool isFR = is_using_quad_foveated();
             uint32_t render_width = (isFR) ? round(get_hmd_width() * get_foveated_ratio()) : get_hmd_width();
             uint32_t render_height = (isFR) ? round(get_hmd_height() * get_foveated_ratio()) : get_hmd_height();
 
@@ -256,7 +256,7 @@ void VR::on_camera_get_projection_matrix(REManagedObject* camera, Matrix4x4f* re
         //return original_func(camera, result);
     }
 
-    if (is_using_afw_foveated()) {
+    if (is_using_quad_foveated()) {
         if (camera != m_multipass_cameras[0] && camera != m_multipass_cameras[1]) {
             return;
         }
@@ -279,15 +279,16 @@ void VR::on_camera_get_projection_matrix(REManagedObject* camera, Matrix4x4f* re
     auto cameras = get_cameras();
     if (m_fix_item_inspection->value() && (camera != cameras[0] && camera != cameras[1])) {
         return;
-    } else if (is_using_any_afw()) {
+    } else if (is_using_any_afw() || is_using_afr_foveated()) {
         std::shared_lock _{get_runtime()->eyes_mtx};
-        auto eye_index = (m_render_frame_count + 1) % 2 == m_left_eye_interval ? EyeLeft : EyeRight;
-        auto other_eye_index = (m_render_frame_count + 1) % 2 == m_left_eye_interval ? EyeRight : EyeLeft;
-        if ((is_using_afw_foveated() && m_multipass.pass == 0)) {
+        auto eye_index = is_using_any_afw()
+            ? ((m_render_frame_count + 1) % 2 == m_left_eye_interval ? EyeLeft : EyeRight)
+            : (m_frame_count % 2 == m_left_eye_interval ? EyeLeft : EyeRight);
+        if (is_using_quad_foveated() && m_multipass.pass == 0) {
             *result = get_runtime()->foveated_projections[eye_index];
         }
         else {
-            if (eye_index == EyeLeft) {
+            if (is_using_any_afw() && eye_index == EyeLeft) {
                 eye_index = m_frame_count % 2 == m_left_eye_interval ? EyeLeft : EyeRight;
             }
             *result = get_runtime()->projections[eye_index];
@@ -571,7 +572,7 @@ void VR::on_prepare_output_layer_draw(sdk::renderer::layer::PrepareOutput* layer
         return;
     }
 
-    if (!is_using_afw_foveated()) {
+    if (!is_using_quad_foveated()) {
         return;
     }
 
@@ -643,7 +644,7 @@ bool VR::on_pre_scene_layer_update(sdk::renderer::layer::Scene* layer, void* ren
     }
 
     m_multipass.pass = 0;
-    if (is_using_afw_foveated()) {
+    if (is_using_quad_foveated()) {
         const auto real_main_camera = sdk::get_primary_camera();
         const auto layer_camera = layer->get_main_camera_if_possible();
 
@@ -695,7 +696,7 @@ void VR::on_scene_layer_update(sdk::renderer::layer::Scene* layer, void* render_
         return;
     }
 
-    if (is_using_afw_foveated()) {
+    if (is_using_quad_foveated()) {
         const auto layer_camera = layer->get_camera();
 
         if (layer_camera != m_multipass_cameras[0] && layer_camera != m_multipass_cameras[1]) {
@@ -705,18 +706,23 @@ void VR::on_scene_layer_update(sdk::renderer::layer::Scene* layer, void* render_
     auto eye_index = m_frame_count % 2 == m_left_eye_interval ? EyeLeft : EyeRight;
     auto other_eye_index = m_frame_count % 2 == m_left_eye_interval ? EyeRight : EyeLeft;
 
-    bool is_foveated_pass = (is_using_afw_foveated() && m_multipass.pass == 0);
+    bool is_foveated_pass = (is_using_quad_foveated() && m_multipass.pass == 0);
+    // AFW calls update_matrices() every frame ([1] = 2 frames ago = same eye);
+    // Raw AFR calls update_matrices() once per eye pair ([0] = previous pair = same eye).
+    const auto& prev_same_eye_foveated_proj = is_using_afr_foveated()
+        ? get_runtime()->old_foveated_projections[0][eye_index]
+        : get_runtime()->old_foveated_projections[1][eye_index];
 
     if (is_foveated_pass && m_scene_layer_data[layer].size() > 0) {
         SceneLayerData& d = m_scene_layer_data[layer][0];
         oldViewMatrix[eye_index] = is_fix_dlss() ? d.old_view_matrix[eye_index] : d.old_view_matrix[other_eye_index];
-        oldFoveatedProjectionMatrix[eye_index] = is_fix_dlss() ? get_runtime()->old_foveated_projections[1][eye_index]
+        oldFoveatedProjectionMatrix[eye_index] = is_fix_dlss() ? prev_same_eye_foveated_proj
                                                                : get_runtime()->old_foveated_projections[0][other_eye_index];
     }
 
     auto fix_motion_vectors = [&](SceneLayerData& d) {
         auto old_view_matrix = d.old_view_matrix[eye_index];
-        auto old_projection_matrix = is_foveated_pass ? get_runtime()->old_foveated_projections[1][eye_index] : get_runtime()->projections[eye_index];
+        auto old_projection_matrix = is_foveated_pass ? prev_same_eye_foveated_proj : get_runtime()->projections[eye_index];
         d.scene_info->old_view_projection_matrix = old_projection_matrix * old_view_matrix;
     };
 
@@ -847,6 +853,11 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle* InHandle) {
         vr->uiBufferDesc[1].pTexture = NULL;
         vr->uiBufferTex[0] = NULL;
         vr->uiBufferTex[1] = NULL;
+        {
+            std::scoped_lock _{vr->m_afr_fovea_mtx};
+            vr->m_afr_fovea_backup[0].Reset();
+            vr->m_afr_fovea_backup[1].Reset();
+        }
         //vr->renderDepthDesc.pTexture = NULL;
         if (vr->vrDLSSHandle[1] != NULL) {
             auto result2 = o_NVSDK_NGX_D3D12_ReleaseFeature(vr->vrDLSSHandle[1]);
@@ -874,7 +885,7 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
         InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &mvScaleX);
         InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &mvScaleY);
         vr->rawMotionVectorsTex = motionVectors;
-        if (vr->is_hmd_active() && motionVectors && vr->motionVectorsDesc.pTexture) {
+        if (vr->is_hmd_active() && motionVectors && vr->d3d12Renderer && vr->motionVectorsDesc.pTexture) {
 
             auto desc1 = motionVectors->GetDesc();
             auto desc2 = vr->motionVectorsDesc.pTexture->GetDesc();
@@ -886,28 +897,22 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                     src.pTexture = depth;
                     vr->d3d12Renderer->Copy(InCmdList, vr->foveatedDepthDesc, src);
                 }
-
-                if (vr->is_fix_dlss()) {
-                    EyeIndex nEye = (vr->get_vr_frame_count() % 2 == 0) ? EyeLeft : EyeRight;
-                    auto currHandle = vr->vrDLSSHandle[0];
-                    if (nEye == EyeLeft) {
-                        currHandle = vr->vrDLSSHandle[0];
-                    } else {
-                        currHandle = vr->vrDLSSHandle[1];
-                    }
-
-                    // current rendered eye
-                    auto result = o_NVSDK_NGX_D3D12_EvaluateFeature(InCmdList, currHandle, InParameters, InCallback);
-                    if (NVSDK_NGX_FAILED(result)) {
-                        spdlog::error("Failed DLSS 00, code = 0x{0:x}", result);
-                    }
-                    return result;
-                }
             }
             else {
                 spdlog::error("hk_NVSDK_NGX_D3D12_EvaluateFeature motionVectorsTex mistmatch! Desc1:{}x{} {}  Desc2:{}x{} {}", desc1.Width,
                     desc1.Height, (int)desc1.Format, desc2.Width, desc2.Height, (int)desc2.Format);
             }
+        }
+        if (vr->is_hmd_active() && vr->is_fix_dlss() && vr->vrDLSSHandle[1] != NULL) {
+            EyeIndex nEye = vr->get_render_eye_index();
+            auto currHandle = (nEye == EyeLeft) ? vr->vrDLSSHandle[0] : vr->vrDLSSHandle[1];
+
+            // current rendered eye
+            auto result = o_NVSDK_NGX_D3D12_EvaluateFeature(InCmdList, currHandle, InParameters, InCallback);
+            if (NVSDK_NGX_FAILED(result)) {
+                spdlog::error("Failed DLSS 00, code = 0x{0:x}", result);
+            }
+            return result;
         }
     }
     auto result = o_NVSDK_NGX_D3D12_EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
@@ -925,7 +930,7 @@ ffxReturnCode_t hk_ffxCreateContext(ffxContext* context, ffxCreateContextDescHea
         auto result2 = o_ffxCreateContext(&vr->vrContexts[1], desc, NULL);
         spdlog::info("Additional FSR context create result 0x{0:x}", (INT64)result2);
     }
-    return o_ffxCreateContext(context, desc, memCb);
+    return result;
 }
 
 ffxReturnCode_t hk_ffxDestroyContext(ffxContext* context, const void** memCb) {
@@ -939,6 +944,11 @@ ffxReturnCode_t hk_ffxDestroyContext(ffxContext* context, const void** memCb) {
         vr->uiBufferDesc[1].pTexture = NULL;
         vr->uiBufferTex[0] = NULL;
         vr->uiBufferTex[1] = NULL;
+        {
+            std::scoped_lock _{vr->m_afr_fovea_mtx};
+            vr->m_afr_fovea_backup[0].Reset();
+            vr->m_afr_fovea_backup[1].Reset();
+        }
         if (vr->vrContexts[1] != NULL) {
             auto result2 = o_ffxDestroyContext(&vr->vrContexts[1], NULL);
             spdlog::info("Additional FSR context release result 0x{0:x}", (INT64)result2);
@@ -957,7 +967,7 @@ ffxReturnCode_t hk_ffxDispatch(ffxContext* context, const ffxDispatchDescHeader*
         FfxApiResource mvApiResource = upscaleDesc->motionVectors;
         float mvScaleX = upscaleDesc->motionVectorScale[0];
         float mvScaleY = upscaleDesc->motionVectorScale[1];
-        if (vr->is_hmd_active() && depthApiResource.resource && mvApiResource.resource && vr->motionVectorsDesc.pTexture) {
+        if (vr->is_hmd_active() && depthApiResource.resource && mvApiResource.resource && vr->d3d12Renderer && vr->motionVectorsDesc.pTexture) {
             auto InCmdList = (ID3D12GraphicsCommandList*)upscaleDesc->commandList;
             auto depth = (ID3D12Resource*)depthApiResource.resource;
             auto motionVectors = (ID3D12Resource*)mvApiResource.resource;
@@ -971,71 +981,137 @@ ffxReturnCode_t hk_ffxDispatch(ffxContext* context, const ffxDispatchDescHeader*
                     src.pTexture = depth;
                     vr->d3d12Renderer->Copy(InCmdList, vr->foveatedDepthDesc, src);
                 }
-                if (vr->is_fix_dlss()) {
-                    EyeIndex nEye = (vr->get_vr_frame_count() % 2 == 0) ? EyeLeft : EyeRight;
-                    auto currHandle = vr->vrContexts[0];
-                    if (nEye == EyeLeft) {
-                        currHandle = vr->vrContexts[0];
-                    } else {
-                        currHandle = vr->vrContexts[1];
-                    }
-
-                    // current rendered eye
-                    auto result = o_ffxDispatch(&currHandle, desc);
-                    if (result != 0) {
-                        spdlog::error("Failed FSR 00, code = 0x{0:x}", result);
-                    }
-                    return result;
-                }
             } else {
                 spdlog::error("hk_ffxDispatch motionVectorsTex mistmatch! Desc1:{}x{} {}  Desc2:{}x{} {}", desc1.Width,
                     desc1.Height, (int)desc1.Format, desc2.Width, desc2.Height, (int)desc2.Format);
             }
         }
+        if (vr->is_hmd_active() && vr->is_fix_dlss() && vr->vrContexts[1] != NULL && context == vr->vrContexts[0]) {
+            EyeIndex nEye = vr->get_render_eye_index();
+            auto currHandle = (nEye == EyeLeft) ? vr->vrContexts[0] : vr->vrContexts[1];
+
+            // current rendered eye
+            auto result = o_ffxDispatch(&currHandle, desc);
+            if (result != 0) {
+                spdlog::error("Failed FSR 00, code = 0x{0:x}", result);
+            }
+            return result;
+        }
     }
     return o_ffxDispatch(context, desc);
 }
 
+static std::mutex rtvMapMutex{};
 static std::unordered_map<SIZE_T, ID3D12Resource*> rtvMap{};
 
 decltype(&ID3D12GraphicsCommandList::ClearRenderTargetView) ptrClearRenderTargetView; // 48
 void WINAPI hk_ID3D12GraphicsCommandList_ClearRenderTargetView(ID3D12GraphicsCommandList* This, D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const FLOAT  ColorRGBA[4], UINT NumRects, const D3D12_RECT* pRects)
 {
     const auto& vr = VR::get();
-    if ((ColorRGBA[0] == 1.0f || ColorRGBA[1] == 1.0f) && rtvMap.contains(RenderTargetView.ptr)) {
-        auto rtvTex = rtvMap[RenderTargetView.ptr];
+    if (vr && vr->is_using_quad_foveated() && (ColorRGBA[0] == 1.0f || ColorRGBA[1] == 1.0f)) {
+        ID3D12Resource* rtvTex = nullptr;
+        {
+            std::scoped_lock _{rtvMapMutex};
+            if (auto it = rtvMap.find(RenderTargetView.ptr); it != rtvMap.end()) {
+                rtvTex = it->second;
+            }
+        }
+        if (rtvTex != nullptr) {
         int eyeIndex = 0;
         if (ColorRGBA[0] == 1.0f) {
-            //spdlog::info("Cleared RED! rtvTex = {:p}", (void*)rtvMap[RenderTargetView.ptr]);
             eyeIndex = ColorRGBA[3] == 0 ? 0 : 1;
         }
         else if (ColorRGBA[1] == 1.0f) {
-            //spdlog::info("Cleared GREEN! rtvTex = {:p}", (void*)rtvMap[RenderTargetView.ptr]);
             eyeIndex = ColorRGBA[3] == 0 ? 0 : 1;
         }
 
-        static TextureDesc tempBufferDesc[2];
-        if (tempBufferDesc[eyeIndex].pTexture != rtvTex) {
-            tempBufferDesc[eyeIndex].pTexture = rtvTex;
-            tempBufferDesc[eyeIndex].initialState = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            vr->d3d12Renderer->SetupTextureDesc(tempBufferDesc[eyeIndex]);
-        }
-
-        if (!vr->multipassBackupDesc[eyeIndex].pTexture) {
-            auto desc = tempBufferDesc[eyeIndex].pTexture->GetDesc();
-            vr->d3d12Renderer->CreateTexture(desc.Width, desc.Height, desc.Format, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, vr->multipassBackupDesc[eyeIndex], true);
-        } else {
-            auto desc1 = vr->multipassBackupDesc[eyeIndex].pTexture->GetDesc();
-            auto desc2 = tempBufferDesc[eyeIndex].pTexture->GetDesc();
-            if (desc1.Width != desc2.Width || desc1.Height != desc2.Height || desc1.Format != desc2.Format) {
-                vr->d3d12Renderer->CreateTexture(desc2.Width, desc2.Height, desc2.Format, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, vr->multipassBackupDesc[eyeIndex], true);
+        if (vr->is_using_afw_foveated() && vr->d3d12Renderer) {
+            static TextureDesc tempBufferDesc[2];
+            if (tempBufferDesc[eyeIndex].pTexture != rtvTex) {
+                tempBufferDesc[eyeIndex].pTexture = rtvTex;
+                tempBufferDesc[eyeIndex].initialState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                vr->d3d12Renderer->SetupTextureDesc(tempBufferDesc[eyeIndex]);
             }
-        }
 
-        if (vr->multipassBackupDesc[eyeIndex].pTexture) {
-            vr->d3d12Renderer->Copy(This, vr->multipassBackupDesc[eyeIndex], tempBufferDesc[eyeIndex]);
+            if (!vr->multipassBackupDesc[eyeIndex].pTexture) {
+                auto desc = tempBufferDesc[eyeIndex].pTexture->GetDesc();
+                vr->d3d12Renderer->CreateTexture(desc.Width, desc.Height, desc.Format, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, vr->multipassBackupDesc[eyeIndex], true);
+            } else {
+                auto desc1 = vr->multipassBackupDesc[eyeIndex].pTexture->GetDesc();
+                auto desc2 = tempBufferDesc[eyeIndex].pTexture->GetDesc();
+                if (desc1.Width != desc2.Width || desc1.Height != desc2.Height || desc1.Format != desc2.Format) {
+                    vr->d3d12Renderer->CreateTexture(desc2.Width, desc2.Height, desc2.Format, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, vr->multipassBackupDesc[eyeIndex], true);
+                }
+            }
+
+            if (vr->multipassBackupDesc[eyeIndex].pTexture) {
+                vr->d3d12Renderer->Copy(This, vr->multipassBackupDesc[eyeIndex], tempBufferDesc[eyeIndex]);
+            }
+            return;
+        } else if (vr->is_using_afr_foveated()) {
+            // Standalone D3D12 capture of Pass 0 (fovea) color — zero PDAFWPlugin.dll dependency.
+            auto& hook = g_framework->get_d3d12_hook();
+            ID3D12Device* device = hook ? hook->get_device() : nullptr;
+            if (device != nullptr) {
+                const auto srcDesc = rtvTex->GetDesc();
+                Microsoft::WRL::ComPtr<ID3D12Resource> dst;
+                {
+                    std::scoped_lock _{vr->m_afr_fovea_mtx};
+                    auto& slot = vr->m_afr_fovea_backup[eyeIndex];
+                    bool needCreate = (slot == nullptr);
+                    if (!needCreate) {
+                        const auto dstDesc = slot->GetDesc();
+                        if (dstDesc.Width != srcDesc.Width || dstDesc.Height != srcDesc.Height || dstDesc.Format != srcDesc.Format) {
+                            needCreate = true;
+                        }
+                    }
+                    if (needCreate) {
+                        D3D12_HEAP_PROPERTIES hp{};
+                        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                        D3D12_RESOURCE_DESC rd = srcDesc;
+                        rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        Microsoft::WRL::ComPtr<ID3D12Resource> created;
+                        if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&created)))) {
+                            created->SetName(eyeIndex == 0 ? L"AFR Fovea Backup Left" : L"AFR Fovea Backup Right");
+                            slot = created;
+                        }
+                    }
+                    dst = slot;
+                }
+                if (dst != nullptr) {
+                    D3D12_RESOURCE_BARRIER pre[2]{};
+                    pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    pre[0].Transition.pResource = rtvTex;
+                    pre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    pre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    pre[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    pre[1].Transition.pResource = dst.Get();
+                    pre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    pre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    pre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    This->ResourceBarrier(2, pre);
+
+                    This->CopyResource(dst.Get(), rtvTex);
+
+                    D3D12_RESOURCE_BARRIER post[2]{};
+                    post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    post[0].Transition.pResource = rtvTex;
+                    post[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    post[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    post[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    post[1].Transition.pResource = dst.Get();
+                    post[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    post[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    post[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    This->ResourceBarrier(2, post);
+                }
+            }
+            return;
         }
-        return;
+        }
     }
 
     return (This->*ptrClearRenderTargetView)(RenderTargetView, ColorRGBA, NumRects, pRects);
@@ -1088,16 +1164,201 @@ decltype(&ID3D12Device::CreateRenderTargetView) ptrCreateRenderTargetView; // 20
 void WINAPI hk_ID3D12Device_CreateRenderTargetView(ID3D12Device* This, ID3D12Resource* pResource, const D3D12_RENDER_TARGET_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) 
 {
     (This->*ptrCreateRenderTargetView)(pResource, pDesc, DestDescriptor);
+    std::scoped_lock _{rtvMapMutex};
     rtvMap[DestDescriptor.ptr] = pResource;
 }
 
 uintptr_t hookVtable(void* target, int index, void* detours) {
     uintptr_t* pVTable = *(uintptr_t**)target;
     DWORD dwOldProct = 0;
-    BOOL bRet = ::VirtualProtect(pVTable, 4, PAGE_READWRITE, &dwOldProct);
+    ::VirtualProtect(&pVTable[index], sizeof(uintptr_t), PAGE_READWRITE, &dwOldProct);
     auto origFunc = pVTable[index];
     pVTable[index] = (uintptr_t)detours;
+    DWORD unused = 0;
+    ::VirtualProtect(&pVTable[index], sizeof(uintptr_t), dwOldProct, &unused);
     return origFunc;
+}
+
+bool VR::has_pd_afw_plugin() noexcept {
+    static const bool present = []() {
+        if (GetModuleHandleW(L"PDAFWPlugin.dll") != nullptr) {
+            return true;
+        }
+        wchar_t exe_path[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0) {
+            std::error_code ec{};
+            if (std::filesystem::exists(std::filesystem::path(exe_path).parent_path() / L"PDAFWPlugin.dll", ec)) {
+                return true;
+            }
+        }
+        std::error_code ec{};
+        return std::filesystem::exists(L"PDAFWPlugin.dll", ec);
+    }();
+    return present;
+}
+
+// Streamline 2.x sl::Constants ABI subset (exact layout from sl_struct.h / sl_consts.h).
+// RE Engine constructs sl::Constants::cameraViewToClip from scalar FOV/aspect and
+// zeroes out the off-axis projection center terms m[2][0] and m[2][1]. When Quad-View
+// DFR is active, restoring those two terms from OpenXR::foveated_projections[eye] lets
+// Streamline and OFXR place the fovea-only DLSS guides at the exact eye-tracked rect.
+struct SlStructType {
+    uint32_t data1;
+    uint16_t data2;
+    uint16_t data3;
+    uint8_t data4[8];
+};
+struct SlBaseStructure {
+    SlBaseStructure* next;
+    SlStructType structType;
+    size_t structVersion;
+};
+struct SlConstantsV2 : SlBaseStructure {
+    float cameraViewToClip[16];
+    float clipToCameraView[16];
+    float clipToLensClip[16];
+    float clipToPrevClip[16];
+    float prevClipToClip[16];
+    float jitterOffset[2];
+    float mvecScale[2];
+    float cameraPinholeOffset[2];
+    float cameraPos[3];
+    float cameraUp[3];
+    float cameraRight[3];
+    float cameraFwd[3];
+    float cameraNear;
+    float cameraFar;
+    float cameraFOV;
+    float cameraAspectRatio;
+    float motionVectorsInvalidValue;
+    char depthInverted;
+    char cameraMotionIncluded;
+    char motionVectors3D;
+    char reset;
+    char orthographicProjection;
+    char motionVectorsDilated;
+    char motionVectorsJittered;
+    float minRelativeLinearDepthObjectSeparation;
+};
+static_assert(offsetof(SlConstantsV2, cameraViewToClip) == 32);
+static_assert(offsetof(SlConstantsV2, clipToCameraView) == 96);
+
+constexpr SlStructType kSlConstantsGuid{0xdcd35ad7u, 0x4e4au, 0x4badu, {0xa9u, 0x0cu, 0xe0u, 0xc4u, 0x9eu, 0xb2u, 0x3au, 0xfeu}};
+using PFn_slSetConstants = int (*)(const SlConstantsV2* values, const void* frame, const void* viewport);
+static PFn_slSetConstants o_slSetConstants = nullptr;
+
+static int hk_slSetConstants(const SlConstantsV2* values, const void* frame, const void* viewport) {
+    const auto& vr = VR::get();
+    if (values && vr && vr->is_hmd_active() && vr->is_using_quad_foveated() &&
+        std::memcmp(&values->structType, &kSlConstantsGuid, sizeof(kSlConstantsGuid)) == 0 &&
+        values->structVersion >= 1 && values->structVersion <= 2) {
+        const float* m = values->cameraViewToClip;
+        // Only patch RE Engine's stripped symmetric row-vector D3D projection.
+        if (m[0] > 0.0f && m[5] > 0.0f &&
+            std::fabs(m[8]) < 1e-5f && std::fabs(m[9]) < 1e-5f &&
+            std::fabs(m[11] + 1.0f) < 1e-3f) {
+            const EyeIndex eye = vr->get_render_eye_index();
+            glm::mat4 fp{};
+            {
+                std::shared_lock _{vr->get_runtime()->eyes_mtx};
+                fp = vr->get_runtime()->foveated_projections[eye];
+            }
+            // Confirm this call is the foveated pass (matches fovea focal lengths).
+            if (fp[0][0] > 0.0f && fp[1][1] > 0.0f &&
+                std::fabs(fp[0][0] - m[0]) <= 0.02f * m[0] &&
+                std::fabs(fp[1][1] - m[5]) <= 0.02f * m[5]) {
+                SlConstantsV2 patched = *values;
+                patched.cameraViewToClip[8] = fp[2][0];
+                patched.cameraViewToClip[9] = fp[2][1];
+                glm::mat4 proj_mat{};
+                std::memcpy(&proj_mat[0][0], patched.cameraViewToClip, sizeof(proj_mat));
+                const glm::mat4 inv_mat = glm::inverse(proj_mat);
+                std::memcpy(patched.clipToCameraView, &inv_mat[0][0], sizeof(inv_mat));
+                return o_slSetConstants(&patched, frame, viewport);
+            }
+        }
+    }
+    return o_slSetConstants(values, frame, viewport);
+}
+
+void VR::ensure_streamline_constants_hook_installed() {
+    if (m_sl_constants_hook_installed) {
+        return;
+    }
+    HMODULE sl_mod = GetModuleHandleA("sl.interposer.dll");
+    if (!sl_mod) {
+        return;
+    }
+    // Verify Streamline 2.x (exports slGetNewFrameToken) before hooking.
+    if (!GetProcAddress(sl_mod, "slGetNewFrameToken")) {
+        m_sl_constants_hook_installed = true;
+        return;
+    }
+    void* fn = reinterpret_cast<void*>(GetProcAddress(sl_mod, "slSetConstants"));
+    if (!fn) {
+        m_sl_constants_hook_installed = true;
+        return;
+    }
+    const auto cr = MH_CreateHook(fn, reinterpret_cast<void*>(&hk_slSetConstants),
+        reinterpret_cast<void**>(&o_slSetConstants));
+    if (cr == MH_OK && MH_EnableHook(fn) == MH_OK) {
+        spdlog::info("[VR] Hooked slSetConstants for Quad-View DFR off-axis fovea frustum");
+        m_sl_constants_hook_installed = true;
+    } else {
+        spdlog::warn("[VR] Failed to hook slSetConstants (status={})", static_cast<int>(cr));
+        m_sl_constants_hook_installed = true;
+    }
+}
+
+void VR::ensure_rtv_hooks_installed() {
+    if (m_rtv_hooks_installed) {
+        return;
+    }
+    auto& hook = g_framework->get_d3d12_hook();
+    ID3D12Device* device = hook ? hook->get_device() : nullptr;
+    if (device == nullptr) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList)))) {
+        spdlog::error("[VR] Failed to create temporary D3D12 command list for RTV hooks");
+        return;
+    }
+    cmdList->Close();
+    *(uintptr_t*)&ptrCreateRenderTargetView = hookVtable(device, 20, hk_ID3D12Device_CreateRenderTargetView);
+    *(uintptr_t*)&ptrClearRenderTargetView = hookVtable(cmdList.Get(), 48, hk_ID3D12GraphicsCommandList_ClearRenderTargetView);
+    m_rtv_hooks_installed = true;
+}
+
+bool VR::ensure_pd_afw_initialized() {
+    if (d3d12Renderer != nullptr) {
+        return true;
+    }
+    if (m_pd_afw_init_attempted) {
+        return false;
+    }
+    m_pd_afw_init_attempted = true;
+    if (!has_pd_afw_plugin()) {
+        spdlog::info("[VR] PDAFWPlugin.dll not found; AFW disabled (Raw AFR / Sequential available)");
+        return false;
+    }
+    auto& hook = g_framework->get_d3d12_hook();
+    if (!hook || !hook->get_device() || !hook->get_command_queue()) {
+        m_pd_afw_init_attempted = false;
+        return false;
+    }
+    pd::DeviceParams params{};
+    params.d3d12Device = hook->get_device();
+    params.d3d12Queue = hook->get_command_queue();
+    d3d12Renderer = InitDevice(params);
+    if (d3d12Renderer == nullptr) {
+        spdlog::error("[VR] PDAFWPlugin InitDevice returned nullptr");
+        return false;
+    }
+    ensure_rtv_hooks_installed();
+    return true;
 }
 
 // Called when the mod is initialized
@@ -1106,21 +1367,15 @@ std::optional<std::string> VR::on_initialize_d3d_thread() try {
     // #############################
     // #Frame Warp Module Start
     // #############################
-    auto& hook = g_framework->get_d3d12_hook();
-    hook->get_command_queue();
-    pd::DeviceParams params{};
-    params.d3d12Device = hook->get_device();
-    params.d3d12Queue = hook->get_command_queue();
-    d3d12Renderer = InitDevice(params);
+    // Install lightweight RTV/ClearRTV vtable hooks early (zero PDAFWPlugin.dll dependency)
+    // so Quad-View DFR can be toggled live in either Raw AFR or AFW mode.
+    ensure_rtv_hooks_installed();
 
-    *(uintptr_t*)&ptrCreateRenderTargetView = hookVtable(params.d3d12Device, 20, hk_ID3D12Device_CreateRenderTargetView);
-
-    auto cmdList = d3d12Renderer->BeginCommandList(0);
-    //*(uintptr_t*)&ptrOMSetRenderTargets = hookVtable(cmdList, 46, hk_ID3D12GraphicsCommandList_OMSetRenderTargets);
-    *(uintptr_t*)&ptrClearRenderTargetView = hookVtable(cmdList, 48, hk_ID3D12GraphicsCommandList_ClearRenderTargetView);
-    //*(uintptr_t*)&ptrCopyTextureRegion = hookVtable(cmdList, 16, hk_ID3D12GraphicsCommandList_CopyTextureRegion);
-    //*(uintptr_t*)&ptrCopyResource = hookVtable(cmdList, 17, hk_ID3D12GraphicsCommandList_CopyResource);
-    d3d12Renderer->EndCommandList(0);
+    // Delay PDAFWPlugin.dll loading until Alternate Frame Warping is actually active,
+    // so Raw AFR (OFXR OSR/AER) and Sequential modes never load PDAFWPlugin.dll.
+    if (is_using_any_afw()) {
+        ensure_pd_afw_initialized();
+    }
 
     if (auto mr = MH_Initialize(); mr != MH_OK) {
         spdlog::error("MH_Initialize failed: {}", (INT)mr);
@@ -2185,7 +2440,7 @@ void VR::update_camera() {
         }
     #endif
 
-        auto projection_matrix = is_using_afw_foveated() ? get_projection_matrix(0) : get_current_projection_matrix(true);
+        auto projection_matrix = is_using_quad_foveated() ? get_projection_matrix(0) : get_current_projection_matrix(true);
 
         // Steps towards getting lens flares and volumetric lighting working
         // Get the FOV from the projection matrix
@@ -2714,7 +2969,7 @@ void VR::disable_bad_effects() {
     }
 
     // Causes crashes on D3D11. May be a performance detriment in VR with new rendering method.
-    const auto is_new_rendering_method = is_using_afw_foveated();
+    const auto is_new_rendering_method = is_using_quad_foveated();
 
     if (!is_new_rendering_method && !is_sf6 && g_framework->get_renderer_type() == REFramework::RendererType::D3D12 && m_enable_asynchronous_rendering->value()) {
         if (get_delay_render_enable_method != nullptr && set_delay_render_enable_method != nullptr) {
@@ -3069,10 +3324,10 @@ void VR::on_present() {
         m_fix_upscalers_wobbling->toggle();
     }
 
-    // case 1: sequential frames and rendered frame == right eye (every two frames)
+    // case 1: sequential frames or raw AFR and rendered frame == right eye (every two frames)
     // case 2: AFW and no foveated rendering (each frame)
     // case 3: AFW and foveated rendering
-    if ((is_using_sf() && m_render_frame_count % 2 == m_right_eye_interval) || 
+    if (((is_using_sf() || is_using_afr()) && m_render_frame_count % 2 == m_right_eye_interval) || 
         (is_using_afw()) ||
         (is_using_afw_foveated())) {
         ResetEvent(m_present_finished_event);
@@ -3146,7 +3401,9 @@ void VR::on_present() {
     if (GetAsyncKeyState(VK_NUMPAD7) == 0 && btn7 == true) {
         btn7 = false;
         int32_t& value = m_rendering_technique->value();
-        value = (value + 1) % 2;
+        value = (value + 1) % 3;
+        m_use_afr->value() = is_using_afr();
+        g_framework->request_save_config();
     }
     static bool btn8 = false;
     if (GetAsyncKeyState(VK_NUMPAD8) < 0 && btn8 == false) {
@@ -3191,8 +3448,16 @@ void VR::on_present() {
         m_enable_sharpening->toggle();
     }
 
-    // only update camera data when not rendering FR frame (which has lower FOV)
-    update_camera_data(m_render_frame_count);
+    // only update camera data when AFW is active
+    if (is_using_any_afw()) {
+        update_camera_data(m_render_frame_count);
+    }
+
+    // Install slSetConstants hook lazily after OpenXR + OFXR are live so it wraps
+    // outside OFXR's streamline_camera hook and feeds OFXR the off-axis fovea frustum.
+    if (!m_sl_constants_hook_installed && runtime->ready() && m_last_frame_count >= 10) {
+        ensure_streamline_constants_hook_installed();
+    }
 
     const auto renderer = g_framework->get_renderer_type();
     vr::EVRCompositorError e = vr::EVRCompositorError::VRCompositorError_None;
@@ -3233,10 +3498,10 @@ void VR::on_present() {
         m_submitted = false;
     }
 
-    // case 1: sequential frames and rendered frame == right eye (every two frames)
+    // case 1: sequential frames or raw AFR and rendered frame == right eye (every two frames)
     // case 2: AFW and no foveated rendering (each frame)
     // case 3: AFW and foveated rendering
-    if ((is_using_sf() && m_render_frame_count % 2 == m_right_eye_interval) || 
+    if (((is_using_sf() || is_using_afr()) && m_render_frame_count % 2 == m_right_eye_interval) || 
         (is_using_afw()) ||
         (is_using_afw_foveated())) {
         SetEvent(m_present_finished_event);
@@ -3258,10 +3523,10 @@ void VR::on_post_present() {
         m_d3d12.on_post_present(this);
     }
     
-    // case 1: sequential frames and rendered frame == right eye (every two frames)
+    // case 1: sequential frames or raw AFR and rendered frame == right eye (every two frames)
     // case 2: AFW and no foveated rendering (each frame)
     // case 3: AFW and foveated rendering
-    if ((is_using_sf() && m_render_frame_count % 2 == m_right_eye_interval) || 
+    if (((is_using_sf() || is_using_afr()) && m_render_frame_count % 2 == m_right_eye_interval) || 
         (is_using_afw()) ||
         (is_using_afw_foveated())) {
         runtime->consume_events(nullptr);
@@ -3685,7 +3950,7 @@ bool VR::on_pre_gui_draw_element(REComponent* gui_element, void* primitive_conte
 
 #if defined(RE9)
                         // fix double vision on button prompts when using AFW/AFR
-                        if ((is_using_afw() || is_using_afw_foveated()) && name_hash == "Gui_ui2010"_fnv) {
+                        if ((is_using_afw() || is_using_afw_foveated() || is_using_afr()) && name_hash == "Gui_ui2010"_fnv) {
                             const auto eye_camera_matrix = m_original_camera_matrix * get_current_eye_transform(true);
                             camera_position = eye_camera_matrix[3];
                         }
@@ -3999,7 +4264,7 @@ void VR::on_pre_begin_rendering(void* entry) {
         update_hmd_state();
     }
 
-    const auto should_update_camera = is_left_eye() || is_using_afw() || is_using_afw_foveated();
+    const auto should_update_camera = is_left_eye() || is_using_afr() || is_using_afw() || is_using_afw_foveated();
 
     if (!inside_on_end && should_update_camera) {
         update_camera();
@@ -4025,7 +4290,7 @@ void VR::on_pre_end_rendering(void* entry) {
         return;
     }
 
-    if (runtime->ready() && ((is_using_sf() && is_left_eye()) || is_using_afw() || is_using_afw_foveated())) {
+    if (runtime->ready() && (((is_using_sf() || is_using_afr()) && is_left_eye()) || is_using_afw() || is_using_afw_foveated())) {
         const auto stage = runtime->get_synchronize_stage();
 
         if (stage == VRRuntime::SynchronizeStage::LATE && runtime->synchronize_frame() == VRRuntime::Error::SUCCESS) {
@@ -4090,7 +4355,7 @@ void VR::on_end_rendering(void* entry) {
         }
     }
 
-    if (is_using_afw() || is_using_afw_foveated()) {
+    if (is_using_afr() || is_using_afw() || is_using_afw_foveated()) {
         restore_camera();
         m_in_render = false;
         return;
@@ -4225,7 +4490,7 @@ void VR::on_wait_rendering(void* entry) {
     // case 1: sequential frames and rendered frame == right eye (every two frames)
     // case 2: AFW and no foveated rendering (each frame)
     // case 3: AFW and foveated rendering
-    if ((is_using_sf() && m_render_frame_count % 2 == m_right_eye_interval) || is_using_afw()|| is_using_afw_foveated()) {
+    if (((is_using_sf() || is_using_afr()) && m_render_frame_count % 2 == m_right_eye_interval) || is_using_afw() || is_using_afw_foveated()) {
         if (WaitForSingleObject(m_present_finished_event, 333) == WAIT_TIMEOUT) {
             timed_out = true;
         }
@@ -4787,8 +5052,22 @@ void VR::on_draw_ui() {
 
     ImGui::Separator();
 
-    m_rendering_technique->draw("Rendering Technique");
-    if (m_rendering_technique->value() == ALTERNATE_FRAME_WARPING) {
+    if (m_rendering_technique->draw("Rendering Technique")) {
+        m_use_afr->value() = is_using_afr();
+        g_framework->request_save_config();
+    }
+    if (m_rendering_technique->value() == ALTERNATE_FRAME_WARPING && !has_pd_afw_plugin()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "PDAFWPlugin.dll not found - running Raw AFR (OFXR) instead.");
+    }
+    if (m_rendering_technique->value() == ALTERNATE_FRAME_RENDERING ||
+        (m_rendering_technique->value() == ALTERNATE_FRAME_WARPING && !has_pd_afw_plugin())) {
+        ImGui::TextDisabled("Raw AFR for OFXR OSR / AER (PDAFWPlugin.dll not loaded)");
+        m_enable_ui_fix->draw("Enable Foveated UI Composite");
+        m_fix_upscalers_wobbling->draw("Fix Upscalers Wobbling");
+        m_fix_item_inspection->draw("Fix Item Inspection Double Vision");
+        m_disable_volumetric_fog->draw("Disable Volumetric Fog");
+    }
+    if (is_using_any_afw()) {
         m_clear_before_framewarp->draw("Clear Before Framewarp");
         m_framewarp_debug->draw("Debug Framewarp");
         m_enable_ui_fix->draw("Enable Framewarp UI Fix");
@@ -4798,7 +5077,9 @@ void VR::on_draw_ui() {
         m_fix_item_inspection->draw("Fix Item Inspection Double Vision");
         m_disable_volumetric_fog->draw("Disable Volumetric Fog");
         m_ignore_motion_threshold->draw("Ignore Motion Threshold");
+    }
 #if defined(RE9)
+    if (is_using_any_afw() || is_using_afr()) {
         m_enable_foveated_rendering->draw("Enable Foveated Rendering");
         static int delayInit = -1;
         static float pendingValue = m_foveated_ratio->value();
@@ -4808,6 +5089,9 @@ void VR::on_draw_ui() {
             value = pendingValue;
         }
         if (m_enable_foveated_rendering->value()) {
+            if (is_using_afr()) {
+                ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "Quad-View DFR + Raw AFR: use OFXR AER Optical Flow or RIFE (turn OFXR Foveated DLSS off).");
+            }
             m_force_fixed_foveated->draw("Force Fixed Foveated Area");
 
             if (ImGui::Button(" 0.33 ")) {
@@ -4832,8 +5116,8 @@ void VR::on_draw_ui() {
             m_foveated_offset_y->draw("Foveated Offset Y");
             m_edge_scan_line_fix_range->draw("Edge Scan Line Fix Range");
         }
-#endif
     }
+#endif
     ImGui::Separator();
 
     m_decoupled_pitch->draw("Decoupled Camera Pitch");
@@ -4940,6 +5224,19 @@ void VR::on_config_load(const utility::Config& cfg) {
         option.config_load(cfg);
     }
 
+    if (m_rendering_technique->value() < 0 || m_rendering_technique->value() > ALTERNATE_FRAME_RENDERING) {
+        m_rendering_technique->value() = ALTERNATE_FRAME_RENDERING;
+    }
+    if (m_rendering_technique->value() == ALTERNATE_FRAME_WARPING && !has_pd_afw_plugin()) {
+        spdlog::info("[VR] PDAFWPlugin.dll absent; switching Rendering Technique to Alternate Frame Rendering (OFXR)");
+        m_rendering_technique->value() = ALTERNATE_FRAME_RENDERING;
+    }
+    const bool afr_now = is_using_afr();
+    if (m_use_afr->value() != afr_now) {
+        m_use_afr->value() = afr_now;
+        g_framework->request_save_config();
+    }
+
     // Run the rest of OpenXR initialization code here that depends on config values
     if (get_runtime()->is_openxr() && get_runtime()->loaded) {
         spdlog::info("[VR] Finishing up OpenXR initialization");
@@ -4954,13 +5251,14 @@ void VR::on_config_load(const utility::Config& cfg) {
 }
 
 void VR::on_config_save(utility::Config& cfg) {
+    m_use_afr->value() = is_using_afr();
     for (IModValue& option : m_options) {
         option.config_save(cfg);
     }
 }
 
 std::array<RECamera*, 2> VR::get_cameras() const {
-    if (is_using_afw_foveated()) {
+    if (is_using_quad_foveated()) {
         return m_multipass_cameras;
     }
 

@@ -400,7 +400,7 @@ VRRuntime::Error OpenXR::update_matrices(float nearz, float farz) {
         
         // To fix scan line artifacts in the periphery, add extra fov to the other eye towards the current eye
         // This is to reduce the gap area between eyes when using TAA.
-        if (vr->is_using_afw_foveated()) {
+        if (vr->is_using_quad_foveated()) {
             float edgeExtend = vr->get_edge_scan_line_fix_range();
             if (edgeExtend > 0) {
                 float edgeExtendTanW = totalTanW * edgeExtend;

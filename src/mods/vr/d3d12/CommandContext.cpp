@@ -10,6 +10,17 @@ namespace d3d12 {
 bool CommandContext::setup(const wchar_t* name) {
     std::scoped_lock _{this->mtx};
 
+    if (this->fence_event && this->waiting_for_fence) {
+        WaitForSingleObject(this->fence_event, 2000);
+    }
+    if (this->fence_event) {
+        CloseHandle(this->fence_event);
+        this->fence_event = nullptr;
+    }
+    this->waiting_for_fence = false;
+    this->has_commands = false;
+    this->fence_value = 0;
+
     this->internal_name = name;
 
     auto& hook = g_framework->get_d3d12_hook();

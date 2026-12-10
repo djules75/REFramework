@@ -62,7 +62,7 @@ void CameraDuplicator::on_pre_application_entry(void* entry, const char* name, s
     }
 
     if (hash == "LockScene"_fnv) {
-        if (!vr->is_hmd_active() || !vr->is_using_afw_foveated()) {
+        if (!vr->is_hmd_active() || !vr->is_using_quad_foveated()) {
             std::scoped_lock _{ m_camera_mutex };
             for (auto camera : m_new_cameras) {
                 auto game_object = utility::re_component::get_game_object((REComponent*)camera);
@@ -98,7 +98,7 @@ void CameraDuplicator::on_application_entry(void* entry, const char* name, size_
             return;
         }
 
-        if (!vr->is_using_afw_foveated()) {
+        if (!vr->is_using_quad_foveated()) {
             return;
         }
 

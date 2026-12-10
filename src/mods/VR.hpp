@@ -42,6 +42,13 @@ public:
     ID3D12Resource* depthTex[2] = {NULL, NULL};
     ID3D12Resource* uiBufferTex[2] = {NULL, NULL};
     D3D12RendererAPI* d3d12Renderer = nullptr;
+    bool m_pd_afw_init_attempted{false};
+    bool m_rtv_hooks_installed{false};
+    static bool has_pd_afw_plugin() noexcept;
+    void ensure_rtv_hooks_installed();
+    bool ensure_pd_afw_initialized();
+    std::mutex m_afr_fovea_mtx{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_afr_fovea_backup[2]{};
 
     ID3D12Resource* rawMotionVectorsTex = NULL;
 
@@ -76,6 +83,17 @@ public:
 
     int get_vr_frame_count() { return m_frame_count; };
     bool is_left_eye() { return m_frame_count % 2 == m_left_eye_interval; };
+    // Render-thread-safe eye index for DLSS/FSR/Streamline hooks.
+    // On the left-eye frame, on_wait_rendering does not block so the game thread
+    // can increment m_frame_count to the right eye before the render thread calls
+    // EvaluateFeature / slSetConstants; m_last_frame_count advances only on
+    // on_present(), so (m_last_frame_count + 1) matches the frame being rendered.
+    EyeIndex get_render_eye_index() const {
+        const int count = (m_last_frame_count >= 0) ? (m_last_frame_count + 1) : m_frame_count;
+        return (count % 2 == m_left_eye_interval) ? EyeLeft : EyeRight;
+    }
+    void ensure_streamline_constants_hook_installed();
+    bool m_sl_constants_hook_installed{false};
 
     bool is_fix_dlss() { return m_fix_upscalers_wobbling->value(); };
     bool is_enable_sharpening() { return m_enable_sharpening->value(); };
@@ -102,7 +120,8 @@ public:
 public:
     enum RenderingTechnique {
         SEQUENTIAL_FRAME, // Two frames, synchronized
-        ALTERNATE_FRAME_WARPING // AFW
+        ALTERNATE_FRAME_WARPING, // AFW
+        ALTERNATE_FRAME_RENDERING // Raw AFR (for OFXR OSR / AER)
     };
 
 public:
@@ -181,16 +200,29 @@ public:
         return m_rendering_technique->value() == RenderingTechnique::SEQUENTIAL_FRAME;
     }
 
+    bool is_using_afr() const {
+        return m_rendering_technique->value() == RenderingTechnique::ALTERNATE_FRAME_RENDERING ||
+               (m_rendering_technique->value() == RenderingTechnique::ALTERNATE_FRAME_WARPING && !has_pd_afw_plugin());
+    }
+
     bool is_using_any_afw() const {
-        return m_rendering_technique->value() == RenderingTechnique::ALTERNATE_FRAME_WARPING;
+        return m_rendering_technique->value() == RenderingTechnique::ALTERNATE_FRAME_WARPING && has_pd_afw_plugin();
     }
 
     bool is_using_afw() const {
-        return m_rendering_technique->value() == RenderingTechnique::ALTERNATE_FRAME_WARPING && !is_foveated_rendering();
+        return is_using_any_afw() && !is_foveated_rendering();
     }
 
     bool is_using_afw_foveated() const {
-        return m_rendering_technique->value() == RenderingTechnique::ALTERNATE_FRAME_WARPING && is_foveated_rendering();
+        return is_using_any_afw() && is_foveated_rendering();
+    }
+
+    bool is_using_afr_foveated() const {
+        return is_using_afr() && is_foveated_rendering();
+    }
+
+    bool is_using_quad_foveated() const {
+        return (is_using_any_afw() || is_using_afr()) && is_foveated_rendering();
     }
 
     bool is_foveated_rendering() const {
@@ -699,14 +731,13 @@ private:
         {
             "Two Frame Sequential",
             "Alternate Frame Warping",
+            "Alternate Frame Rendering (OFXR)",
         }, 
-#if TDB_VER < 69
-        1 // Previous rendering technique
-#else
-        1 // New rendering technique
-#endif
+        (int)RenderingTechnique::ALTERNATE_FRAME_RENDERING
         ) 
     };
+    // Synced with ALTERNATE_FRAME_RENDERING so OFXR detects REFramework AFR via VR_AlternateFrameRendering=true.
+    const ModToggle::Ptr m_use_afr{ ModToggle::create(generate_name("AlternateFrameRendering"), true) };
     const ModToggle::Ptr m_use_custom_view_distance{ ModToggle::create(generate_name("UseCustomViewDistance"), false) };
     const ModToggle::Ptr m_hmd_oriented_audio{ ModToggle::create(generate_name("HMDOrientedAudio"), true) };
     const ModSlider::Ptr m_view_distance{ ModSlider::create(generate_name("CustomViewDistance"), 10.0f, 3000.0f, 500.0f) };
@@ -753,6 +784,7 @@ private:
         *m_recenter_view_key,
         *m_decoupled_pitch,
         *m_rendering_technique,
+        *m_use_afr,
         *m_use_custom_view_distance,
         *m_hmd_oriented_audio,
         *m_view_distance,

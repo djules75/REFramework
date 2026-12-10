@@ -1,4 +1,5 @@
 #include <openvr.h>
+#include <d3dcompiler.h>
 #include <utility/ScopeGuard.hpp>
 
 #include "../VR.hpp"
@@ -42,7 +43,31 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     }
     auto eye_texture = backbuffer;
 
-    if (!m_backbuffer_is_8bit && false) {
+    const bool use_pd_afw = vr->is_using_any_afw() && vr->ensure_pd_afw_initialized();
+    const bool use_afr_foveated = !use_pd_afw && vr->is_using_afr_foveated();
+
+    if (use_afr_foveated) {
+        const auto frame_count_fov = vr->m_render_frame_count;
+        const int eye_idx_fov = (frame_count_fov % 2 == vr->m_left_eye_interval) ? 0 : 1;
+        ComPtr<ID3D12Resource> fovea_res;
+        {
+            std::scoped_lock _{vr->m_afr_fovea_mtx};
+            fovea_res = vr->m_afr_fovea_backup[eye_idx_fov];
+        }
+        const auto foveated_vp = vr->get_runtime()->foveated_viewports[eye_idx_fov];
+        const auto fparams = vr->get_foveated_composite_params();
+        float edge_cutout = vr->get_edge_scan_line_fix_range();
+        edge_cutout = (edge_cutout > 0.0f) ? (1.0f - 1.0f / (1.0f + edge_cutout)) : 0.0f;
+        ID3D12Resource* ui_fovea = vr->m_enable_ui_fix->value() ? vr->uiBufferTex[0] : nullptr;
+        if (ID3D12Resource* composited = m_afr_foveated.render(
+                device, backbuffer.Get(), fovea_res.Get(), ui_fovea,
+                vr->get_hmd_width(), vr->get_hmd_height(), eye_idx_fov,
+                foveated_vp.TopLeftX, foveated_vp.TopLeftY, foveated_vp.Width, foveated_vp.Height,
+                fparams.fFadeLeft, fparams.fFadeRight, fparams.fFadeTop, fparams.fFadeBottom,
+                fparams.fRoundedRadius, edge_cutout, vr->get_foveated_periphery_blur())) {
+            eye_texture = composited;
+        }
+    } else if (!m_backbuffer_is_8bit && !use_pd_afw && m_converted_eye_tex.texture != nullptr) {
         auto command_list = m_backbuffer_copy.commands.cmd_list.Get();
         m_backbuffer_copy.commands.wait(INFINITE);
 
@@ -52,8 +77,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         float clear_color[4]{0.0f, 0.0f, 0.0f, 0.0f};
         m_backbuffer_copy.commands.clear_rtv(m_converted_eye_tex, clear_color, D3D12_RESOURCE_STATE_PRESENT);
 
-        // Convert the backbuffer to 8-bit.
-        render_srv_to_rtv(command_list, m_backbuffer_copy, m_converted_eye_tex, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        // Convert the 10-bit/HDR backbuffer to 8-bit for OpenXR/OpenVR submission.
+        render_srv_to_rtv(command_list, m_backbuffer_copy, m_converted_eye_tex, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT);
 
         m_backbuffer_copy.commands.execute();
 
@@ -69,13 +94,31 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     //#############################
     //#Frame Warp Module Start
     //#############################
+    if (use_pd_afw) {
     EyeIndex nEye = (frame_count % 2 == vr->m_left_eye_interval) ? EyeLeft : EyeRight;
     EyeIndex nEyeOther = (frame_count % 2 == vr->m_left_eye_interval) ? EyeRight : EyeLeft;
+    if (!m_eyeFrameBuffers.eyeFrameBuffers[0].color.pTexture || !m_eyeFrameBuffers.eyeFrameBuffers[1].color.pTexture) {
+        DXGI_FORMAT afw_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        switch (backbuffer->GetDesc().Format) {
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8A8_UNORM:
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                afw_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+                break;
+            default:
+                afw_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+                break;
+        }
+        FrameWarpInitParams init_params = {vr->get_hmd_width(), vr->get_hmd_height(), afw_fmt};
+        m_eyeFrameBuffers = InitFrameWarp(init_params);
+        if (runtime->is_openvr() && m_eyeFrameBuffers.eyeFrameBuffers[0].color.pTexture && m_eyeFrameBuffers.eyeFrameBuffers[1].color.pTexture) {
+            force_reset();
+        }
+    }
     auto eyeFrameBuffer = m_eyeFrameBuffers.eyeFrameBuffers[nEye];
     auto otherEyeFrameBuffer = m_eyeFrameBuffers.eyeFrameBuffers[nEyeOther];
     FrameWarpEvaluateParams params;
-    if ((vr->is_using_any_afw()) && (!m_eyeFrameBuffers.eyeFrameBuffers[0].color.pTexture || !m_eyeFrameBuffers.eyeFrameBuffers[1].color.pTexture))
-        force_reset();
+    if (eyeFrameBuffer.color.pTexture != nullptr) {
 
     auto colorDesc = eyeFrameBuffer.color.pTexture->GetDesc();
     static TextureDesc texDesc[4];
@@ -307,6 +350,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     }
 
     vr->d3d12Renderer->EndCommandList(backbuffer_index);
+    }
+    }
 
     //#############################
     //#Frame Warp Module End
@@ -334,19 +379,24 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     }
 
     // If m_frame_count is even, we're rendering the left eye.
+    const bool pd_afw_ready = use_pd_afw && m_eyeFrameBuffers.eyeFrameBuffers[0].color.pTexture != nullptr && m_eyeFrameBuffers.eyeFrameBuffers[1].color.pTexture != nullptr;
     if (frame_count % 2 == vr->m_left_eye_interval) {
         // OpenXR texture
         if (runtime->is_openxr() && vr->m_openxr->ready()) {
-            m_openxr.copy(0, m_openvr.get_left().texture.Get(), nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-            if (vr->is_using_any_afw()) {
-                m_openxr.copy(1, m_openvr.get_right().texture.Get(), nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            if (pd_afw_ready) {
+                m_openxr.copy(0, m_eyeFrameBuffers.eyeFrameBuffers[0].color.pTexture, nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+                m_openxr.copy(1, m_eyeFrameBuffers.eyeFrameBuffers[1].color.pTexture, nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            } else {
+                m_openxr.copy(0, eye_texture.Get(), nullptr, D3D12_RESOURCE_STATE_PRESENT);
             }
         }
 
         // OpenVR texture
         // Copy the back buffer to the left eye texture (m_left_eye_tex0 holds the intermediate frame).
         if (runtime->is_openvr()) {
-            //m_openvr.copy_left(eye_texture.Get());
+            if (!pd_afw_ready) {
+                m_openvr.copy_left(eye_texture.Get());
+            }
 
             vr::D3D12TextureData_t left {
                 m_openvr.get_left().texture.Get(),
@@ -362,7 +412,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 spdlog::error("[VR] VRCompositor failed to submit left eye: {}", (int)e);
                 return e;
             }
-            if (vr->is_using_any_afw()) {
+            if (pd_afw_ready) {
                 //auto& ctx = m_openvr.acquire_right();
                 //if (params.OutEyeColor && vr->m_use_reprojection->value()) {
                 //    ctx.commands.copy((ID3D12Resource*)params.OutEyeColor, ctx.texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -388,16 +438,20 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     } else {
         // OpenXR texture
         if (runtime->is_openxr() && vr->m_openxr->ready()) {
-            m_openxr.copy(1, m_openvr.get_right().texture.Get(), nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-            if (vr->is_using_any_afw()) {
-                m_openxr.copy(0, m_openvr.get_left().texture.Get(), nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            if (pd_afw_ready) {
+                m_openxr.copy(1, m_eyeFrameBuffers.eyeFrameBuffers[1].color.pTexture, nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+                m_openxr.copy(0, m_eyeFrameBuffers.eyeFrameBuffers[0].color.pTexture, nullptr, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            } else {
+                m_openxr.copy(1, eye_texture.Get(), nullptr, D3D12_RESOURCE_STATE_PRESENT);
             }
         }
 
         // OpenVR texture
         // Copy the back buffer to the right eye texture.
         if (runtime->is_openvr()) {
-            //m_openvr.copy_right(eye_texture.Get());
+            if (!pd_afw_ready) {
+                m_openvr.copy_right(eye_texture.Get());
+            }
 
             vr::D3D12TextureData_t right {
                 m_openvr.get_right().texture.Get(),
@@ -415,7 +469,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             } else {
                 vr->m_submitted = true;
             }
-            if (vr->is_using_any_afw()) {
+            if (pd_afw_ready) {
                 //auto& ctx = m_openvr.acquire_left();
                 //if (params.OutEyeColor && vr->m_use_reprojection->value()) {
                 //    ctx.commands.copy((ID3D12Resource*)params.OutEyeColor, ctx.texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -439,7 +493,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
     vr::EVRCompositorError e = vr::EVRCompositorError::VRCompositorError_None;
 
-    if (frame_count % 2 == vr->m_right_eye_interval || vr->is_using_any_afw()) {
+    if (frame_count % 2 == vr->m_right_eye_interval || pd_afw_ready) {
         ////////////////////////////////////////////////////////////////////////////////
         // OpenXR start ////////////////////////////////////////////////////////////////
         ////////////////////////////////////////////////////////////////////////////////
@@ -521,6 +575,12 @@ void D3D12Component::on_reset(VR* vr) {
     m_prev_backbuffer.Reset();
     m_backbuffer_copy.reset();
     m_converted_eye_tex.reset();
+    m_afr_foveated.reset();
+    if (vr) {
+        std::scoped_lock _{vr->m_afr_fovea_mtx};
+        vr->m_afr_fovea_backup[0].Reset();
+        vr->m_afr_fovea_backup[1].Reset();
+    }
 
     if (runtime->is_openxr() && runtime->loaded) {
         if (m_openxr.last_resolution[0] != vr->get_hmd_width() || m_openxr.last_resolution[1] != vr->get_hmd_height()) {
@@ -636,20 +696,23 @@ void D3D12Component::setup() {
     //#############################
     static uint32_t lastSize[2]{0, 0};
     static DXGI_FORMAT lastFormat = DXGI_FORMAT_UNKNOWN;
-    if ((lastSize[0] != vr->get_hmd_width() || lastSize[1] != vr->get_hmd_height() || lastFormat != rt_desc.Format)) {
+    if (vr->is_using_any_afw() && vr->ensure_pd_afw_initialized() &&
+        (lastSize[0] != vr->get_hmd_width() || lastSize[1] != vr->get_hmd_height() || lastFormat != rt_desc.Format)) {
         FrameWarpInitParams params = {vr->get_hmd_width(), vr->get_hmd_height(), rt_desc.Format};
         m_eyeFrameBuffers = InitFrameWarp(params);
         lastSize[0] = vr->get_hmd_width();
         lastSize[1] = vr->get_hmd_height();
+        lastFormat = rt_desc.Format;
     }
     //#############################
     //#Frame Warp Module End
     //#############################
 
-    // Create converted eye texture
-    if (!m_backbuffer_is_8bit && false) {
+    // Create converted 8-bit eye texture for non-8-bit (e.g. 10-bit/HDR) backbuffers
+    // when submitting directly to OpenXR/OpenVR in Raw AFR / Sequential modes.
+    if (!m_backbuffer_is_8bit) {
         ComPtr<ID3D12Resource> eye_tex{};
-        if (FAILED(device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+        if (FAILED(device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_PRESENT, nullptr,
                 IID_PPV_ARGS(eye_tex.GetAddressOf())))) {
             spdlog::error("[VR] Failed to create converted eye texture.");
             return;
@@ -1083,6 +1146,338 @@ void D3D12Component::OpenXR::copy(
 
             ctx.num_textures_acquired--;
         }
+    }
+}
+
+namespace {
+DXGI_FORMAT srv_format_for_resource(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R11G11B10_FLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
+        default: return fmt;
+    }
+}
+
+constexpr const char* kAfrFoveatedVS = R"(
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VSOut main(uint id : SV_VertexID) {
+    VSOut o;
+    o.uv  = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+)";
+
+constexpr const char* kAfrFoveatedPS = R"(
+cbuffer Params : register(b0) {
+    float4 vpRect;   // TopLeftX, TopLeftY, Width, Height (normalized 0..1)
+    float4 fade;     // Left, Right, Top, Bottom
+    float4 misc;     // roundedRadius, edgeCutout, blurRadius, eyeIdx
+    float4 flags;    // hasFovea, hasUiFovea, texelW, texelH
+};
+Texture2D<float4> periphTex  : register(t0);
+Texture2D<float4> foveaTex   : register(t1);
+Texture2D<float4> uiFoveaTex : register(t2);
+SamplerState linClamp : register(s0);
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+float3 samplePeriph(float2 uv) {
+    float cut = misc.y;
+    float u = (misc.w > 0.5) ? lerp(cut, 1.0, uv.x) : lerp(0.0, 1.0 - cut, uv.x);
+    float2 puv = float2(u, uv.y);
+    float r = misc.z;
+    if (r <= 0.001) {
+        return periphTex.Sample(linClamp, puv).rgb;
+    }
+    float2 d = float2(flags.z, flags.w) * r;
+    float3 sum = periphTex.Sample(linClamp, puv).rgb * 0.25;
+    sum += periphTex.Sample(linClamp, puv + float2( d.x,  0.0)).rgb * 0.125;
+    sum += periphTex.Sample(linClamp, puv + float2(-d.x,  0.0)).rgb * 0.125;
+    sum += periphTex.Sample(linClamp, puv + float2( 0.0,  d.y)).rgb * 0.125;
+    sum += periphTex.Sample(linClamp, puv + float2( 0.0, -d.y)).rgb * 0.125;
+    sum += periphTex.Sample(linClamp, puv + float2( d.x,  d.y)).rgb * 0.0625;
+    sum += periphTex.Sample(linClamp, puv + float2(-d.x,  d.y)).rgb * 0.0625;
+    sum += periphTex.Sample(linClamp, puv + float2( d.x, -d.y)).rgb * 0.0625;
+    sum += periphTex.Sample(linClamp, puv + float2(-d.x, -d.y)).rgb * 0.0625;
+    return sum;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float3 color = samplePeriph(i.uv);
+    if (flags.x > 0.5 && vpRect.z > 1e-4 && vpRect.w > 1e-4) {
+        float2 fuv = (i.uv - vpRect.xy) / vpRect.zw;
+        if (fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) {
+            float3 fovea = foveaTex.Sample(linClamp, fuv).rgb;
+            if (flags.y > 0.5) {
+                float4 ui = uiFoveaTex.Sample(linClamp, fuv);
+                if (ui.a > 1e-4) {
+                    float3 u = saturate(ui.rgb / max(ui.a, 1e-4));
+                    u = pow(saturate((u - 0.024) / (0.982 - 0.024)), 1.0 / 1.10) * 0.958;
+                    fovea = u * ui.a + fovea * saturate(1.0 - ui.a);
+                }
+            }
+            float2 p = fuv - 0.5;
+            float r = clamp(misc.x * 0.5, 0.0, 0.49);
+            float2 q = abs(p) - (0.5 - r);
+            float distInside = -(length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r);
+            float fEdge = max(max(fade.x, fade.y), max(fade.z, fade.w));
+            float mask = (fEdge > 1e-4) ? smoothstep(0.0, fEdge, distInside) : step(0.0, distInside);
+            color = lerp(color, fovea, mask);
+        }
+    }
+    return float4(color, 1.0);
+}
+)";
+} // namespace
+
+bool D3D12Component::AfrFoveatedCompositor::ensure_pipeline(ID3D12Device* device) {
+    if (this->pso != nullptr) {
+        return true;
+    }
+    if (this->init_failed || device == nullptr) {
+        return false;
+    }
+    HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
+    using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+    auto compile = compiler ? reinterpret_cast<D3DCompileFn>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
+    if (!compile) {
+        spdlog::error("[VR] AfrFoveatedCompositor: failed to load D3DCompile from d3dcompiler_47.dll");
+        this->init_failed = true;
+        return false;
+    }
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob, err_blob;
+    if (FAILED(compile(kAfrFoveatedVS, strlen(kAfrFoveatedVS), "AfrFovVS", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs_blob, &err_blob))) {
+        spdlog::error("[VR] AfrFoveatedCompositor VS compile error: {}", err_blob ? (const char*)err_blob->GetBufferPointer() : "unknown");
+        this->init_failed = true;
+        return false;
+    }
+    err_blob.Reset();
+    if (FAILED(compile(kAfrFoveatedPS, strlen(kAfrFoveatedPS), "AfrFovPS", nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps_blob, &err_blob))) {
+        spdlog::error("[VR] AfrFoveatedCompositor PS compile error: {}", err_blob ? (const char*)err_blob->GetBufferPointer() : "unknown");
+        this->init_failed = true;
+        return false;
+    }
+
+    CD3DX12_DESCRIPTOR_RANGE srv_range{};
+    srv_range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0);
+    CD3DX12_ROOT_PARAMETER root_params[2]{};
+    root_params[0].InitAsConstants(16, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL);
+    root_params[1].InitAsDescriptorTable(1, &srv_range, D3D12_SHADER_VISIBILITY_PIXEL);
+
+    CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    CD3DX12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.Init(2, root_params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+    ComPtr<ID3DBlob> rs_blob;
+    err_blob.Reset();
+    if (FAILED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &err_blob)) ||
+        FAILED(device->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), IID_PPV_ARGS(&this->root_sig)))) {
+        spdlog::error("[VR] AfrFoveatedCompositor root signature failed");
+        this->init_failed = true;
+        return false;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = this->root_sig.Get();
+    pso_desc.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+    pso_desc.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+    pso_desc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+    pso_desc.SampleMask = UINT_MAX;
+    pso_desc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+    pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso_desc.DepthStencilState.DepthEnable = FALSE;
+    pso_desc.DepthStencilState.StencilEnable = FALSE;
+    pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso_desc.NumRenderTargets = 1;
+    pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pso_desc.SampleDesc.Count = 1;
+    if (FAILED(device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&this->pso)))) {
+        spdlog::error("[VR] AfrFoveatedCompositor PSO creation failed");
+        this->init_failed = true;
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC srv_hd{};
+    srv_hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srv_hd.NumDescriptors = 3;
+    srv_hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&srv_hd, IID_PPV_ARGS(&this->srv_heap)))) {
+        this->init_failed = true;
+        return false;
+    }
+    this->srv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_hd{};
+    rtv_hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtv_hd.NumDescriptors = 2;
+    if (FAILED(device->CreateDescriptorHeap(&rtv_hd, IID_PPV_ARGS(&this->rtv_heap)))) {
+        this->init_failed = true;
+        return false;
+    }
+    this->rtv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+    if (!this->cmd.setup(L"AFR Foveated Compositor")) {
+        this->init_failed = true;
+        return false;
+    }
+    spdlog::info("[VR] AfrFoveatedCompositor pipeline initialized");
+    return true;
+}
+
+ID3D12Resource* D3D12Component::AfrFoveatedCompositor::render(
+    ID3D12Device* device,
+    ID3D12Resource* backbuffer,
+    ID3D12Resource* fovea_backup,
+    ID3D12Resource* ui_fovea,
+    uint32_t target_w,
+    uint32_t target_h,
+    int eye_idx,
+    float vp_x, float vp_y, float vp_w, float vp_h,
+    float fade_l, float fade_r, float fade_t, float fade_b,
+    float rounded_radius,
+    float edge_cutout,
+    float blur_radius)
+{
+    if (!device || !backbuffer || target_w == 0 || target_h == 0) {
+        return nullptr;
+    }
+    if (!ensure_pipeline(device)) {
+        return nullptr;
+    }
+
+    this->cmd.wait(INFINITE);
+
+    const auto bb_desc = backbuffer->GetDesc();
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    if (!this->periph_copy || this->periph_w != bb_desc.Width || this->periph_h != bb_desc.Height || this->periph_fmt != bb_desc.Format) {
+        this->periph_copy.Reset();
+        D3D12_RESOURCE_DESC pd = bb_desc;
+        pd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &pd,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&this->periph_copy)))) {
+            return nullptr;
+        }
+        this->periph_copy->SetName(L"AFR Foveated Periphery Copy");
+        this->periph_w = static_cast<uint32_t>(bb_desc.Width);
+        this->periph_h = bb_desc.Height;
+        this->periph_fmt = bb_desc.Format;
+    }
+
+    if (!this->output || this->out_w != target_w || this->out_h != target_h) {
+        this->output.Reset();
+        D3D12_RESOURCE_DESC od{};
+        od.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        od.Width = target_w;
+        od.Height = target_h;
+        od.DepthOrArraySize = 1;
+        od.MipLevels = 1;
+        od.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        od.SampleDesc.Count = 1;
+        od.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &od,
+                D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&this->output)))) {
+            return nullptr;
+        }
+        this->output->SetName(L"AFR Foveated Composite Output");
+        this->out_w = target_w;
+        this->out_h = target_h;
+        device->CreateRenderTargetView(this->output.Get(), nullptr, this->rtv_heap->GetCPUDescriptorHandleForHeapStart());
+    }
+
+    auto create_srv = [&](UINT slot, ID3D12Resource* res) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = srv_format_for_resource(res->GetDesc().Format);
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2D.MipLevels = 1;
+        auto cpu = this->srv_heap->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += static_cast<SIZE_T>(slot) * this->srv_inc;
+        device->CreateShaderResourceView(res, &sd, cpu);
+    };
+
+    create_srv(0, this->periph_copy.Get());
+    create_srv(1, fovea_backup ? fovea_backup : this->periph_copy.Get());
+    create_srv(2, ui_fovea ? ui_fovea : this->periph_copy.Get());
+
+    auto* cl = this->cmd.cmd_list.Get();
+    this->cmd.copy(backbuffer, this->periph_copy.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    auto to_rt = CD3DX12_RESOURCE_BARRIER::Transition(this->output.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cl->ResourceBarrier(1, &to_rt);
+
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = this->rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+    D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(target_w), static_cast<float>(target_h), 0.0f, 1.0f};
+    D3D12_RECT scissor{0, 0, static_cast<LONG>(target_w), static_cast<LONG>(target_h)};
+    cl->RSSetViewports(1, &vp);
+    cl->RSSetScissorRects(1, &scissor);
+
+    ID3D12DescriptorHeap* heaps[] = {this->srv_heap.Get()};
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetGraphicsRootSignature(this->root_sig.Get());
+    cl->SetPipelineState(this->pso.Get());
+    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    const float constants[16] = {
+        vp_x, vp_y, vp_w, vp_h,
+        fade_l, fade_r, fade_t, fade_b,
+        rounded_radius, edge_cutout, blur_radius, static_cast<float>(eye_idx),
+        fovea_backup ? 1.0f : 0.0f,
+        (fovea_backup && ui_fovea) ? 1.0f : 0.0f,
+        this->periph_w > 0 ? (1.0f / static_cast<float>(this->periph_w)) : 0.0f,
+        this->periph_h > 0 ? (1.0f / static_cast<float>(this->periph_h)) : 0.0f,
+    };
+    cl->SetGraphicsRoot32BitConstants(0, 16, constants, 0);
+    cl->SetGraphicsRootDescriptorTable(1, this->srv_heap->GetGPUDescriptorHandleForHeapStart());
+    cl->DrawInstanced(3, 1, 0, 0);
+
+    auto to_present = CD3DX12_RESOURCE_BARRIER::Transition(this->output.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    cl->ResourceBarrier(1, &to_present);
+
+    if (ui_fovea && (ui_fovea->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
+        auto ui_rtv = this->rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        ui_rtv.ptr += this->rtv_inc;
+        device->CreateRenderTargetView(ui_fovea, nullptr, ui_rtv);
+        auto ui_to_rt = CD3DX12_RESOURCE_BARRIER::Transition(ui_fovea, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cl->ResourceBarrier(1, &ui_to_rt);
+        const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        cl->ClearRenderTargetView(ui_rtv, black, 0, nullptr);
+        auto ui_to_srv = CD3DX12_RESOURCE_BARRIER::Transition(ui_fovea, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cl->ResourceBarrier(1, &ui_to_srv);
+    }
+
+    this->cmd.has_commands = true;
+    this->cmd.execute();
+    return this->output.Get();
+}
+
+void D3D12Component::AfrFoveatedCompositor::reset() {
+    this->cmd.reset();
+    this->periph_copy.Reset();
+    this->output.Reset();
+    this->periph_w = 0;
+    this->periph_h = 0;
+    this->periph_fmt = DXGI_FORMAT_UNKNOWN;
+    this->out_w = 0;
+    this->out_h = 0;
+    if (this->pso != nullptr) {
+        this->cmd.setup(L"AFR Foveated Compositor");
     }
 }
 } // namespace vrmod
